@@ -18,6 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"os/exec"
+	"sync"
+	"github.com/k1LoW/duration"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -39,20 +42,22 @@ var octocovNameRe = regexp.MustCompile(`(?i)(octocov|coverage)`)
 type Gh struct {
 	client   *github.Client
 	v4Client *githubv4.Client
+	timeout  time.Duration
+	mu       sync.Mutex
+	env      []string
+	bin      string
+	repo     string
 }
 
 func New() (*Gh, error) {
-	client, err := factory.NewGithubClient(factory.Timeout(10 * time.Second))
+	bin, err := exec.LookPath("gh")
 	if err != nil {
 		return nil, err
 	}
-
-	token, _, _, v4ep := factory.GetTokenAndEndpoints()
-	v4c := githubv4.NewEnterpriseClient(v4ep, oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})))
-
 	return &Gh{
-		client:   client,
-		v4Client: v4c,
+		bin:     bin,
+		timeout: 10 * time.Second,
+		env:     os.Environ(),
 	}, nil
 }
 
@@ -60,11 +65,33 @@ func (g *Gh) Client() *github.Client {
 	return g.client
 }
 
+func (g *Gh) ensureClient() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.client != nil {
+		return nil
+	}
+	client, err := factory.NewGithubClient(factory.Timeout(g.timeout))
+	if err != nil {
+		return err
+	}
+	token, _, _, v4ep := factory.GetTokenAndEndpoints()
+	v4c := githubv4.NewEnterpriseClient(v4ep, oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})))
+	g.client = client
+	g.v4Client = v4c
+	return nil
+}
+
 func (g *Gh) SetClient(client *github.Client) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.client = client
 }
 
 func (g *Gh) PushContent(ctx context.Context, owner, repo, branch, content, cp, message string) error {
+	if err := g.ensureClient(); err != nil {
+		return err
+	}
 	srv := g.client.Git
 	dRef, _, err := srv.GetRef(ctx, owner, repo, path.Join("heads", branch))
 	if err != nil {
@@ -135,6 +162,9 @@ func (g *Gh) PushContent(ctx context.Context, owner, repo, branch, content, cp, 
 }
 
 func (g *Gh) FetchDefaultBranch(ctx context.Context, owner, repo string) (string, error) {
+	if err := g.ensureClient(); err != nil {
+		return "", err
+	}
 	r, _, err := g.client.Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		return "", err
@@ -143,6 +173,9 @@ func (g *Gh) FetchDefaultBranch(ctx context.Context, owner, repo string) (string
 }
 
 func (g *Gh) FetchRawRootURL(ctx context.Context, owner, repo string) (string, error) {
+	if err := g.ensureClient(); err != nil {
+		return "", err
+	}
 	b, err := g.FetchDefaultBranch(ctx, owner, repo)
 	if err != nil {
 		return "", err
@@ -177,6 +210,9 @@ func (g *Gh) FetchRawRootURL(ctx context.Context, owner, repo string) (string, e
 }
 
 func (g *Gh) DetectCurrentJobID(ctx context.Context, owner, repo string) (int64, error) {
+	if err := g.ensureClient(); err != nil {
+		return 0, err
+	}
 	if os.Getenv("GITHUB_RUN_ID") == "" {
 		return 0, fmt.Errorf("env %s is not set", "GITHUB_RUN_ID")
 	}
@@ -232,6 +268,9 @@ func (g *Gh) DetectCurrentBranch(ctx context.Context) (string, error) {
 }
 
 func (g *Gh) DetectCurrentPullRequestNumber(ctx context.Context, owner, repo string) (int, error) {
+	if err := g.ensureClient(); err != nil {
+		return 0, err
+	}
 	if os.Getenv("GITHUB_PULL_REQUEST_NUMBER") != "" {
 		return strconv.Atoi(os.Getenv("GITHUB_PULL_REQUEST_NUMBER"))
 	}
@@ -266,6 +305,9 @@ func (g *Gh) DetectCurrentPullRequestNumber(ctx context.Context, owner, repo str
 }
 
 func (g *Gh) ReplaceInsertToBody(ctx context.Context, owner, repo string, number int, content, key string) error {
+	if err := g.ensureClient(); err != nil {
+		return err
+	}
 	sig := generateSig(key)
 	pr, _, err := g.client.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
@@ -300,6 +342,9 @@ type PullRequest struct {
 }
 
 func (g *Gh) FetchPullRequest(ctx context.Context, owner, repo string, number int) (*PullRequest, error) {
+	if err := g.ensureClient(); err != nil {
+		return nil, err
+	}
 	pr, _, err := g.client.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
 		return nil, err
@@ -321,6 +366,9 @@ type PullRequestFile struct {
 }
 
 func (g *Gh) FetchPullRequestFiles(ctx context.Context, owner, repo string, number int) ([]*PullRequestFile, error) {
+	if err := g.ensureClient(); err != nil {
+		return nil, err
+	}
 	var files []*PullRequestFile
 	page := 1
 	for {
@@ -346,6 +394,9 @@ func (g *Gh) FetchPullRequestFiles(ctx context.Context, owner, repo string, numb
 }
 
 func (g *Gh) FetchChangedFiles(ctx context.Context, owner, repo string) ([]*PullRequestFile, error) {
+	if err := g.ensureClient(); err != nil {
+		return nil, err
+	}
 	base, err := g.FetchDefaultBranch(ctx, owner, repo)
 	if err != nil {
 		return nil, err
@@ -369,6 +420,9 @@ func (g *Gh) FetchChangedFiles(ctx context.Context, owner, repo string) ([]*Pull
 }
 
 func (g *Gh) FetchStepExecutionTimeByTime(ctx context.Context, owner, repo string, jobID int64, t time.Time) (time.Duration, error) {
+	if err := g.ensureClient(); err != nil {
+		return 0, err
+	}
 	p := backoff.Exponential( //nostyle:funcfmt
 		backoff.WithMinInterval(time.Second),
 		backoff.WithMaxInterval(30*time.Second),
@@ -399,6 +453,9 @@ func (g *Gh) FetchStepExecutionTimeByTime(ctx context.Context, owner, repo strin
 }
 
 func (g *Gh) FetchStepByTime(ctx context.Context, owner, repo string, jobID int64, t time.Time) (Step, error) {
+	if err := g.ensureClient(); err != nil {
+		return Step{}, err
+	}
 	p := backoff.Exponential( //nostyle:funcfmt
 		backoff.WithMinInterval(time.Second),
 		backoff.WithMaxInterval(30*time.Second),
@@ -433,12 +490,15 @@ func (g *Gh) FetchStepByTime(ctx context.Context, owner, repo string, jobID int6
 }
 
 type Step struct {
-	Name        string
-	StartedAt   time.Time
-	CompletedAt time.Time
+	Name        string    `json:"name"`
+	StartedAt   time.Time `json:"startedAt"`
+	CompletedAt time.Time `json:"completedAt"`
 }
 
 func (g *Gh) FetchStepsByName(ctx context.Context, owner, repo string, name string) ([]Step, error) {
+	if err := g.ensureClient(); err != nil {
+		return nil, err
+	}
 	if os.Getenv("GITHUB_RUN_ID") == "" {
 		return nil, fmt.Errorf("env %s is not set", "GITHUB_RUN_ID")
 	}
@@ -494,6 +554,9 @@ L:
 }
 
 func (g *Gh) PutComment(ctx context.Context, owner, repo string, n int, comment, key string) error {
+	if err := g.ensureClient(); err != nil {
+		return err
+	}
 	sig := generateSig(key)
 	if err := g.minimizePreviousComments(ctx, owner, repo, n, sig); err != nil {
 		return err
@@ -506,6 +569,9 @@ func (g *Gh) PutComment(ctx context.Context, owner, repo string, n int, comment,
 }
 
 func (g *Gh) PutCommentWithDeletion(ctx context.Context, owner, repo string, n int, comment, key string) error {
+	if err := g.ensureClient(); err != nil {
+		return err
+	}
 	sig := generateSig(key)
 	if err := g.deletePreviousComments(ctx, owner, repo, n, sig); err != nil {
 		return err
@@ -528,6 +594,9 @@ type ArtifactFile struct {
 }
 
 func (g *Gh) FetchLatestArtifact(ctx context.Context, owner, repo, name, fp string) (*ArtifactFile, error) {
+	if err := g.ensureClient(); err != nil {
+		return nil, err
+	}
 	const maxRedirect = 5
 	page := 1
 	for {
@@ -574,11 +643,11 @@ func (g *Gh) FetchLatestArtifact(ctx context.Context, owner, repo, name, fp stri
 				out := new(bytes.Buffer)
 				size, err := io.CopyN(out, in, maxCopySize)
 				if !errors.Is(err, io.EOF) {
-					_ = in.Close() //nostyle:handlerrors
+					_ = in.Close()
 					return nil, err
 				}
 				if size >= maxCopySize {
-					_ = in.Close() //nostyle:handlerrors
+					_ = in.Close()
 					return nil, fmt.Errorf("too large file size to copy: %d >= %d", size, maxCopySize)
 				}
 				if err := in.Close(); err != nil {
@@ -587,7 +656,7 @@ func (g *Gh) FetchLatestArtifact(ctx context.Context, owner, repo, name, fp stri
 				return &ArtifactFile{
 					Name:      file.Name,
 					Content:   out.Bytes(),
-					CreatedAt: a.CreatedAt.Time,
+					CreatedAt: a.GetCreatedAt().Time,
 				}, nil
 			}
 		}
@@ -598,7 +667,18 @@ func (g *Gh) FetchLatestArtifact(ctx context.Context, owner, repo, name, fp stri
 	return nil, errors.New("artifact not found")
 }
 
+func (g *Gh) GetPullRequest(ctx context.Context, owner, repo string, number int) (*PullRequest, error) {
+	pr := &PullRequest{}
+	if err := g.runJSON(pr, "pr", "view", strconv.Itoa(number), "--json", "number,isDraft,labels"); err != nil {
+		return nil, err
+	}
+	return pr, nil
+}
+
 func (g *Gh) IsPrivate(ctx context.Context, owner, repo string) (bool, error) {
+	if err := g.ensureClient(); err != nil {
+		return false, err
+	}
 	r, _, err := g.client.Repositories.Get(ctx, owner, repo)
 	if err != nil {
 		return false, err
@@ -649,6 +729,9 @@ func (g *Gh) minimizePreviousComments(ctx context.Context, owner, repo string, n
 }
 
 func (g *Gh) deletePreviousComments(ctx context.Context, owner, repo string, n int, sig string) error {
+	if err := g.ensureClient(); err != nil {
+		return err
+	}
 	page := 1
 	for {
 		opts := &github.IssueListCommentsOptions{
@@ -677,6 +760,67 @@ func (g *Gh) deletePreviousComments(ctx context.Context, owner, repo string, n i
 	return nil
 }
 
+
+
+func (g *Gh) CollectStepExecutionTimes(ctx context.Context, owner, repo, runID, stepName string) (time.Duration, error) {
+	ins, err := duration.Parse(runID)
+	if err == nil {
+		// As mock
+		return ins, nil
+	}
+
+	// Get all jobs
+	jobs := Jobs{}
+	if err := g.runJSON(&jobs, "run", "view", runID, "--json", "jobs"); err != nil {
+		return 0, err
+	}
+	if len(jobs.Jobs) == 0 {
+		return 0, errors.New("no jobs found")
+	}
+
+	var sum time.Duration
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	errs := []string{}
+	for _, j := range jobs.Jobs {
+		wg.Add(1)
+		go func(job Job) {
+			defer wg.Done()
+			// Get steps of job
+			s := &Steps{}
+			if err := g.runJSON(s, "run", "view", "--job", job.ID, "--json", "steps"); err != nil {
+				mu.Lock()
+				errs = append(errs, err.Error())
+				mu.Unlock()
+				return
+			}
+			for _, step := range s.Steps {
+				if step.Name == stepName {
+					mu.Lock()
+					sum += step.CompletedAt.Sub(step.StartedAt)
+					mu.Unlock()
+				}
+			}
+		}(j)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		return 0, fmt.Errorf("failed to collect step execution times: %s", strings.Join(errs, "\n"))
+	}
+	return sum, nil
+}
+
+type Jobs struct {
+	Jobs []Job `json:"jobs"`
+}
+
+type Job struct {
+	ID string `json:"databaseId"`
+}
+
+type Steps struct {
+	Steps []Step `json:"steps"`
+}
 func PushUsingLocalGit(ctx context.Context, gitRoot string, addPaths []string, message string) (int, error) {
 	r, err := git.PlainOpen(gitRoot)
 	if err != nil {
@@ -848,4 +992,31 @@ func generateSig(key string) string {
 		return "<!-- octocov -->"
 	}
 	return fmt.Sprintf("<!-- octocov:%s -->", key)
+}
+
+func (g *Gh) runJSON(v any, args ...string) error {
+	stdout := new(bytes.Buffer)
+	stderr := new(bytes.Buffer)
+	cmd, err := g.cmd(g.bin, args...)
+	if err != nil {
+		return err
+	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("gh command failed: %s\n%s", err, stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), v); err != nil {
+		return fmt.Errorf("failed to unmarshal gh command output: %s\n%s", err, stdout.String())
+	}
+	return nil
+}
+
+func (g *Gh) cmd(bin string, args ...string) (*exec.Cmd, error) {
+	c := exec.Command(bin, args...)
+	c.Env = append(os.Environ(), g.env...)
+	if g.repo != "" {
+		c.Env = append(c.Env, fmt.Sprintf("GH_REPO=%s", g.repo))
+	}
+	return c, nil
 }

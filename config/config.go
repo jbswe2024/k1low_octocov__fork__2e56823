@@ -397,7 +397,7 @@ func (c *Config) CheckIf(cond string) (bool, error) {
 		return false, err
 	}
 	if c.gh == nil {
-		g, err := gh.New()
+					g, err := gh.New()
 		if err != nil {
 			return false, err
 		}
